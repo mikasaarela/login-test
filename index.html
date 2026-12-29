@@ -17,7 +17,7 @@
 <body>
   <h1>Auth0 access token demo</h1>
   <div id="status"></div>
-  <p><button id="login" hidden>Log in</button></p>
+  <p id="again" hidden><a id="againLink" href="#">Log in again</a></p>
   <div id="result" hidden>
     <h2>Decoded payload</h2>
     <pre id="payload"></pre>
@@ -30,6 +30,7 @@
 <script>
 /*
  * Usage:  index.html?clientId=<client id>&domain=<tenant domain>
+ * Logs in automatically on load (no button); &error responses stop and show a "Log in again" link.
  * Optional: &audience=<API identifier> (default svc.common-api)  &scope="openid profile email"  &connection=<connection name>
  *
  * Authorization Code flow with PKCE, no libraries. The client must be a "Single Page Application"
@@ -40,6 +41,14 @@ const STORAGE_KEY = "auth0-demo";
 const DEFAULT_AUDIENCE = "svc.common-api";
 const $ = (id) => document.getElementById(id);
 const redirectUri = location.origin + location.pathname;
+
+const readSaved = () => JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null");
+
+const showAgain = (search) => {
+  if (!search) return;
+  $("againLink").href = redirectUri + search;
+  $("again").hidden = false;
+};
 
 const setStatus = (text, isError = false) => {
   const el = $("status");
@@ -64,7 +73,7 @@ const normalizeDomain = (value) => {
 async function startLogin(cfg) {
   const verifier = randomString(48);
   const state = randomString(16);
-  sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ ...cfg, verifier, state }));
+  sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ ...cfg, verifier, state, search: location.search }));
 
   const params = new URLSearchParams({
     response_type: "code",
@@ -81,7 +90,7 @@ async function startLogin(cfg) {
 }
 
 async function finishLogin(code, returnedState) {
-  const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null");
+  const saved = readSaved();
   if (!saved || saved.state !== returnedState) throw new Error("State mismatch; start the login again.");
 
   const res = await fetch(`https://${saved.domain}/oauth/token`, {
@@ -121,6 +130,7 @@ async function main() {
   // Returning from Auth0
   if (q.has("code") || q.has("error")) {
     history.replaceState({}, "", redirectUri);
+    showAgain(readSaved()?.search);
     if (q.has("error")) return setStatus(`${q.get("error")}: ${q.get("error_description") || ""}`, true);
     setStatus("Exchanging code for token...");
     try {
@@ -149,9 +159,8 @@ async function main() {
     connection: q.get("connection") || "",
     scope: q.get("scope") || "openid profile email",
   };
-  setStatus(`Tenant ${domain}, client ${clientId}${cfg.audience ? `, audience ${cfg.audience}` : ""}`);
-  $("login").hidden = false;
-  $("login").onclick = () => startLogin(cfg);
+  setStatus(`Redirecting to ${domain} (client ${clientId}${cfg.audience ? `, audience ${cfg.audience}` : ""})...`);
+  startLogin(cfg);
 }
 
 main();
