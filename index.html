@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Auth0 access token demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1f2933; }
+    h1 { font-size: 1.4rem; }
+    pre { background: #f4f5f7; padding: 1rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+    button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
+    code { background: #f4f5f7; padding: 0 .25rem; border-radius: 3px; }
+    .error { color: #b42318; }
+    .muted { color: #667085; font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <h1>Auth0 access token demo</h1>
+  <div id="status"></div>
+  <p><button id="login" hidden>Log in</button></p>
+  <div id="result" hidden>
+    <h2>Decoded payload</h2>
+    <pre id="payload"></pre>
+    <h2>Decoded header</h2>
+    <pre id="header"></pre>
+    <h2>Raw access token</h2>
+    <pre id="raw"></pre>
+  </div>
+
+<script>
+/*
+ * Usage:  index.html?clientId=<client id>&domain=<tenant domain>
+ * Optional: &audience=<API identifier> (default svc.common-api)  &scope="openid profile email"  &connection=<connection name>
+ *
+ * Authorization Code flow with PKCE, no libraries. The client must be a "Single Page Application"
+ * in Auth0, and this page's URL (without query string) must be listed in its Allowed Callback URLs
+ * and Allowed Web Origins.
+ */
+const STORAGE_KEY = "auth0-demo";
+const DEFAULT_AUDIENCE = "svc.common-api";
+const $ = (id) => document.getElementById(id);
+const redirectUri = location.origin + location.pathname;
+
+const setStatus = (text, isError = false) => {
+  const el = $("status");
+  el.textContent = text;
+  el.className = isError ? "error" : "";
+};
+
+const b64url = (bytes) =>
+  btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const randomString = (n = 32) => b64url(crypto.getRandomValues(new Uint8Array(n)));
+const sha256 = (s) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+
+const decodeJwtPart = (part) =>
+  JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(part.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))));
+
+// Accept a bare hostname only, so the page cannot be used to redirect to an arbitrary URL.
+const normalizeDomain = (value) => {
+  const host = (value || "").trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  return /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i.test(host) ? host : null;
+};
+
+async function startLogin(cfg) {
+  const verifier = randomString(48);
+  const state = randomString(16);
+  sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ ...cfg, verifier, state }));
+
+  const params = new URLSearchParams({
+    response_type: "code",
+    client_id: cfg.clientId,
+    redirect_uri: redirectUri,
+    scope: cfg.scope,
+    state,
+    code_challenge: b64url(await sha256(verifier)),
+    code_challenge_method: "S256",
+  });
+  if (cfg.audience) params.set("audience", cfg.audience);
+  if (cfg.connection) params.set("connection", cfg.connection);
+  location.assign(`https://${cfg.domain}/authorize?${params}`);
+}
+
+async function finishLogin(code, returnedState) {
+  const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null");
+  if (!saved || saved.state !== returnedState) throw new Error("State mismatch; start the login again.");
+
+  const res = await fetch(`https://${saved.domain}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      grant_type: "authorization_code",
+      client_id: saved.clientId,
+      code,
+      code_verifier: saved.verifier,
+      redirect_uri: redirectUri,
+    }),
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error_description || body.error || `Token request failed (${res.status})`);
+  return body.access_token;
+}
+
+function showToken(token) {
+  $("raw").textContent = token;
+  const parts = token.split(".");
+  try {
+    if (parts.length !== 3) throw new Error("not a JWT");
+    $("header").textContent = JSON.stringify(decodeJwtPart(parts[0]), null, 2);
+    $("payload").textContent = JSON.stringify(decodeJwtPart(parts[1]), null, 2);
+  } catch {
+    $("header").textContent = "-";
+    $("payload").textContent =
+      "The access token is opaque (not a JWT). The API for the requested audience must issue JWT access tokens.";
+  }
+  $("result").hidden = false;
+}
+
+async function main() {
+  const q = new URLSearchParams(location.search);
+
+  // Returning from Auth0
+  if (q.has("code") || q.has("error")) {
+    history.replaceState({}, "", redirectUri);
+    if (q.has("error")) return setStatus(`${q.get("error")}: ${q.get("error_description") || ""}`, true);
+    setStatus("Exchanging code for token...");
+    try {
+      const token = await finishLogin(q.get("code"), q.get("state"));
+      setStatus("Login successful.");
+      showToken(token);
+    } catch (e) {
+      setStatus(e.message, true);
+    } finally {
+      sessionStorage.removeItem(STORAGE_KEY);
+    }
+    return;
+  }
+
+  // Starting
+  const clientId = q.get("clientId");
+  const domain = normalizeDomain(q.get("domain"));
+  if (!clientId || !domain) {
+    setStatus("Missing or invalid parameters. Use ?clientId=<client id>&domain=<tenant domain>", true);
+    return;
+  }
+  const cfg = {
+    clientId,
+    domain,
+    audience: q.get("audience") || DEFAULT_AUDIENCE,
+    connection: q.get("connection") || "",
+    scope: q.get("scope") || "openid profile email",
+  };
+  setStatus(`Tenant ${domain}, client ${clientId}${cfg.audience ? `, audience ${cfg.audience}` : ""}`);
+  $("login").hidden = false;
+  $("login").onclick = () => startLogin(cfg);
+}
+
+main();
+</script>
+</body>
+</html>
