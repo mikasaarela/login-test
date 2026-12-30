@@ -3,59 +3,89 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Auth0 access token demo</title>
+  <title>Auth0 demo</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1f2933; }
-    h1 { font-size: 1.4rem; }
-    pre { background: #f4f5f7; padding: 1rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
-    button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
-    code { background: #f4f5f7; padding: 0 .25rem; border-radius: 3px; }
-    .error { color: #b42318; }
-    .muted { color: #667085; font-size: .9rem; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: system-ui, sans-serif; color: #f2f4f7; background: #0b1020;
+      display: flex; align-items: center; justify-content: center; text-align: center; overflow: hidden;
+    }
+    #fireworks { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .panel { position: relative; z-index: 1; padding: 1rem; }
+    [hidden] { display: none !important; }
+
+    .spinner {
+      width: 64px; height: 64px; margin: 0 auto 1.25rem; border-radius: 50%;
+      border: 6px solid rgba(255, 255, 255, .15); border-top-color: #7dd3fc;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    h1 { font-size: clamp(2.5rem, 8vw, 5rem); margin: 0 0 2rem; text-shadow: 0 0 24px rgba(125, 211, 252, .6); }
+    button {
+      padding: .7rem 1.6rem; font-size: 1rem; cursor: pointer; border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, .4); background: rgba(255, 255, 255, .08); color: inherit;
+    }
+    button:hover { background: rgba(255, 255, 255, .18); }
+    a { color: #7dd3fc; }
+    .error { color: #fda29b; }
+    .muted { color: #98a2b3; }
   </style>
 </head>
 <body>
-  <h1>Auth0 access token demo</h1>
-  <div id="status"></div>
-  <p id="again" hidden><a id="againLink" href="#">Log in again</a></p>
-  <div id="result" hidden>
-    <h2>Decoded payload</h2>
-    <pre id="payload"></pre>
-    <h2>Decoded header</h2>
-    <pre id="header"></pre>
-    <h2>Raw access token</h2>
-    <pre id="raw"></pre>
+  <canvas id="fireworks"></canvas>
+
+  <div class="panel" id="loading">
+    <div class="spinner" role="progressbar" aria-label="Signing in"></div>
+    <div id="status" class="muted">Signing in...</div>
+  </div>
+
+  <div class="panel" id="message" hidden>
+    <p id="messageText"></p>
+    <p id="again" hidden><a id="againLink" href="#">Log in again</a></p>
+  </div>
+
+  <div class="panel" id="hello" hidden>
+    <h1 id="helloText"></h1>
+    <button id="logout" type="button">Log out</button>
   </div>
 
 <script>
 /*
  * Usage:  index.html?clientId=<client id>&domain=<tenant domain>
- * Logs in automatically on load (no button); &error responses stop and show a "Log in again" link.
+ * Logs in automatically on load; shows a spinner until the login has completed, then a fireworks
+ * "Hello <name>" screen with a Log out button.
  * Optional: &audience=<API identifier> (default svc.common-api)  &scope="openid profile email"  &connection=<connection name>
  *
  * Authorization Code flow with PKCE, no libraries. The client must be a "Single Page Application"
- * in Auth0, and this page's URL (without query string) must be listed in its Allowed Callback URLs
- * and Allowed Web Origins.
+ * in Auth0, and this page's URL (without query string) must be listed in its Allowed Callback URLs,
+ * Allowed Web Origins and Allowed Logout URLs.
  */
-const STORAGE_KEY = "auth0-demo";
+const STORAGE_KEY = "auth0-demo";            // login in progress (verifier, state)
+const SESSION_KEY = "auth0-demo-session";    // logged in user (name, domain, clientId, search)
+const LOGGED_OUT_KEY = "auth0-demo-loggedout"; // set just before the logout redirect
 const DEFAULT_AUDIENCE = "svc.common-api";
 const $ = (id) => document.getElementById(id);
 const redirectUri = location.origin + location.pathname;
 
-const readSaved = () => JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null");
+const readJson = (key) => JSON.parse(sessionStorage.getItem(key) || "null");
 
-const showAgain = (search) => {
-  if (!search) return;
-  $("againLink").href = redirectUri + search;
-  $("again").hidden = false;
+// ---- screens ----
+const show = (name) => {
+  for (const id of ["loading", "message", "hello"]) $(id).hidden = id !== name;
+};
+const setStatus = (text) => { $("status").textContent = text; };
+const showMessage = (text, { isError = false, againSearch = null } = {}) => {
+  $("messageText").textContent = text;
+  $("messageText").className = isError ? "error" : "muted";
+  if (againSearch) {
+    $("againLink").href = redirectUri + againSearch;
+    $("again").hidden = false;
+  }
+  show("message");
 };
 
-const setStatus = (text, isError = false) => {
-  const el = $("status");
-  el.textContent = text;
-  el.className = isError ? "error" : "";
-};
-
+// ---- PKCE helpers ----
 const b64url = (bytes) =>
   btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const randomString = (n = 32) => b64url(crypto.getRandomValues(new Uint8Array(n)));
@@ -70,6 +100,7 @@ const normalizeDomain = (value) => {
   return /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i.test(host) ? host : null;
 };
 
+// ---- login ----
 async function startLogin(cfg) {
   const verifier = randomString(48);
   const state = randomString(16);
@@ -89,9 +120,8 @@ async function startLogin(cfg) {
   location.assign(`https://${cfg.domain}/authorize?${params}`);
 }
 
-async function finishLogin(code, returnedState) {
-  const saved = readSaved();
-  if (!saved || saved.state !== returnedState) throw new Error("State mismatch; start the login again.");
+async function finishLogin(saved, code, returnedState) {
+  if (saved.state !== returnedState) throw new Error("State mismatch; start the login again.");
 
   const res = await fetch(`https://${saved.domain}/oauth/token`, {
     method: "POST",
@@ -106,52 +136,167 @@ async function finishLogin(code, returnedState) {
   });
   const body = await res.json();
   if (!res.ok) throw new Error(body.error_description || body.error || `Token request failed (${res.status})`);
-  return body.access_token;
+  return body;
 }
 
-function showToken(token) {
-  $("raw").textContent = token;
-  const parts = token.split(".");
+const displayName = (claims) =>
+  claims.name ||
+  [claims.given_name, claims.family_name].filter(Boolean).join(" ") ||
+  claims.nickname ||
+  claims.email ||
+  "there";
+
+async function resolveName(saved, tokens) {
   try {
-    if (parts.length !== 3) throw new Error("not a JWT");
-    $("header").textContent = JSON.stringify(decodeJwtPart(parts[0]), null, 2);
-    $("payload").textContent = JSON.stringify(decodeJwtPart(parts[1]), null, 2);
-  } catch {
-    $("header").textContent = "-";
-    $("payload").textContent =
-      "The access token is opaque (not a JWT). The API for the requested audience must issue JWT access tokens.";
-  }
-  $("result").hidden = false;
+    if (tokens.id_token) return displayName(decodeJwtPart(tokens.id_token.split(".")[1]));
+  } catch { /* fall through to /userinfo */ }
+  try {
+    const res = await fetch(`https://${saved.domain}/userinfo`, {
+      headers: { Authorization: `Bearer ${tokens.access_token}` },
+    });
+    if (res.ok) return displayName(await res.json());
+  } catch { /* use the default */ }
+  return "there";
 }
 
+// ---- logout ----
+function logout() {
+  const session = readJson(SESSION_KEY);
+  sessionStorage.removeItem(SESSION_KEY);
+  if (!session) return location.assign(redirectUri);
+  sessionStorage.setItem(LOGGED_OUT_KEY, JSON.stringify({ search: session.search }));
+  const params = new URLSearchParams({ client_id: session.clientId, returnTo: redirectUri });
+  location.assign(`https://${session.domain}/v2/logout?${params}`);
+}
+
+// ---- hello screen ----
+function showHello(name) {
+  $("helloText").textContent = `Hello ${name}`;
+  show("hello");
+  startFireworks();
+}
+
+// ---- fireworks ----
+let fireworksStarted = false;
+function startFireworks() {
+  if (fireworksStarted) return;
+  fireworksStarted = true;
+  const canvas = $("fireworks");
+  const ctx = canvas.getContext("2d");
+  const resize = () => { canvas.width = innerWidth; canvas.height = innerHeight; };
+  resize();
+  addEventListener("resize", resize);
+
+  const rockets = [];
+  const sparks = [];
+  const GRAVITY = 0.05;
+
+  const launch = () => {
+    rockets.push({
+      x: canvas.width * (0.15 + Math.random() * 0.7),
+      y: canvas.height,
+      vx: (Math.random() - 0.5) * 2,
+      vy: -(Math.max(8, canvas.height / 75) + Math.random() * 3),
+      hue: Math.random() * 360,
+    });
+  };
+
+  const explode = (r) => {
+    const count = 70 + Math.floor(Math.random() * 50);
+    const speed = 2 + Math.random() * 3;
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2;
+      const v = speed * (0.6 + Math.random() * 0.4);
+      sparks.push({
+        x: r.x, y: r.y, vx: Math.cos(angle) * v, vy: Math.sin(angle) * v,
+        life: 1, decay: 0.008 + Math.random() * 0.012, hue: r.hue + (Math.random() - 0.5) * 40,
+      });
+    }
+  };
+
+  let last = 0;
+  const frame = (t) => {
+    // Fading overdraw leaves trails.
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = "rgba(11, 16, 32, 0.22)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = "lighter";
+
+    if (t - last > 450) { launch(); last = t; }
+
+    for (let i = rockets.length - 1; i >= 0; i--) {
+      const r = rockets[i];
+      r.x += r.vx; r.y += r.vy; r.vy += GRAVITY * 2;
+      ctx.fillStyle = `hsl(${r.hue} 100% 75%)`;
+      ctx.fillRect(r.x, r.y, 2, 6);
+      if (r.vy >= -1) { explode(r); rockets.splice(i, 1); }
+    }
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i];
+      s.x += s.vx; s.y += s.vy; s.vy += GRAVITY; s.vx *= 0.99; s.life -= s.decay;
+      if (s.life <= 0) { sparks.splice(i, 1); continue; }
+      ctx.fillStyle = `hsla(${s.hue} 100% 60% / ${s.life})`;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    requestAnimationFrame(frame);
+  };
+  // Opening salvo
+  for (let i = 0; i < 3; i++) setTimeout(launch, i * 200);
+  requestAnimationFrame(frame);
+}
+
+// ---- main ----
 async function main() {
+  $("logout").addEventListener("click", logout);
   const q = new URLSearchParams(location.search);
 
-  // Returning from Auth0
+  // Returning from Auth0 after login
   if (q.has("code") || q.has("error")) {
     history.replaceState({}, "", redirectUri);
-    showAgain(readSaved()?.search);
-    if (q.has("error")) return setStatus(`${q.get("error")}: ${q.get("error_description") || ""}`, true);
-    setStatus("Exchanging code for token...");
+    const saved = readJson(STORAGE_KEY);
+    sessionStorage.removeItem(STORAGE_KEY);
+    if (q.has("error")) {
+      return showMessage(`${q.get("error")}: ${q.get("error_description") || ""}`, {
+        isError: true,
+        againSearch: saved?.search,
+      });
+    }
+    setStatus("Completing sign in...");
     try {
-      const token = await finishLogin(q.get("code"), q.get("state"));
-      setStatus("Login successful.");
-      showToken(token);
+      if (!saved) throw new Error("Login session not found; start the login again.");
+      const tokens = await finishLogin(saved, q.get("code"), q.get("state"));
+      const name = await resolveName(saved, tokens);
+      sessionStorage.setItem(
+        SESSION_KEY,
+        JSON.stringify({ name, domain: saved.domain, clientId: saved.clientId, search: saved.search })
+      );
+      showHello(name);
     } catch (e) {
-      setStatus(e.message, true);
-    } finally {
-      sessionStorage.removeItem(STORAGE_KEY);
+      showMessage(e.message, { isError: true, againSearch: saved?.search });
     }
     return;
   }
 
-  // Starting
+  // Back from logout
+  const loggedOut = readJson(LOGGED_OUT_KEY);
+  if (loggedOut) {
+    sessionStorage.removeItem(LOGGED_OUT_KEY);
+    return showMessage("You have been logged out.", { againSearch: loggedOut.search });
+  }
+
+  // Page reload while logged in
   const clientId = q.get("clientId");
   const domain = normalizeDomain(q.get("domain"));
+  const session = readJson(SESSION_KEY);
+  if (session && !clientId) return showHello(session.name);
+
+  // Starting
   if (!clientId || !domain) {
-    setStatus("Missing or invalid parameters. Use ?clientId=<client id>&domain=<tenant domain>", true);
-    return;
+    return showMessage("Missing or invalid parameters. Use ?clientId=<client id>&domain=<tenant domain>", { isError: true });
   }
+  sessionStorage.removeItem(SESSION_KEY);
   const cfg = {
     clientId,
     domain,
@@ -159,7 +304,7 @@ async function main() {
     connection: q.get("connection") || "",
     scope: q.get("scope") || "openid profile email",
   };
-  setStatus(`Redirecting to ${domain} (client ${clientId}${cfg.audience ? `, audience ${cfg.audience}` : ""})...`);
+  setStatus("Signing in...");
   startLogin(cfg);
 }
 
